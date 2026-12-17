@@ -800,7 +800,7 @@ impl<H: BuildHasher> CuckooFilter<H> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use std::{
-        collections::{HashSet, VecDeque},
+        collections::{HashMap, VecDeque, hash_map::Entry},
         hash::Hasher,
         ops::Range,
     };
@@ -958,7 +958,7 @@ mod tests {
         filter.insert(&test_item_2); // Sharing the same bucket as "test"
 
         let test_item_3 = PredefinedBucketItem((3 << 32) + 2);
-        filter.insert(&test_item_3); // Another bucket, but also valid for "test" bucket
+        filter.insert(&test_item_3); // A separate bucket
 
         let test_item_4 = PredefinedBucketItem((5 << 32) + 2);
         filter.insert(&test_item_4); // Takes bucket of "test_item_3"
@@ -974,18 +974,21 @@ mod tests {
         assert!(filter.contains(&test_item_4));
 
         let test_item_5 = PredefinedBucketItem((1 << 32) + 2);
-        // Insert a new item which has to take one of the 2 fully occupied buckets
-        let kicked = filter.insert(&test_item_5);
-        assert!(kicked.is_some(), "An item had to be kicked");
-        assert!(filter.contains(&test_item_5));
+        // All three odd fingerprints map only to bucket 2. Random kicks can
+        // evict the newly inserted item as well as either previous occupant.
+        let kicked = filter.insert(&test_item_5).unwrap();
         assert!(filter.contains(&test_item_unrelated));
-
-        for item in [&test_item, &test_item_2, &test_item_3, &test_item_4]
-            .iter()
-            .filter(|i| !kicked.as_ref().unwrap().matches_key(i, &filter))
-        {
-            assert!(filter.contains(item), "Only one item should be kicked");
+        assert!(filter.contains(&test_item));
+        assert!(filter.contains(&test_item_2));
+        let mut missing = 0;
+        for item in [&test_item_3, &test_item_4, &test_item_5] {
+            let present = filter.contains(item);
+            assert_eq!(present, !kicked.matches_key(item, &filter));
+            if !present {
+                missing += 1;
+            }
         }
+        assert_eq!(missing, 1);
     }
 
     #[test]
@@ -1075,6 +1078,54 @@ mod tests {
     }
 
     #[test]
+    fn evicting_one_fingerprint_leaves_its_collision_in_another_bucket() {
+        let filter = CuckooFilter::new(
+            CuckooConfiguration::builder(2)
+                .bucket_size(1.try_into().unwrap())
+                .with_lru(LruConfig::default())
+                .build()
+                .unwrap(),
+            TestHasher(0),
+        );
+        // With TestHasher, odd fingerprints have the same primary and alternate index.
+        let first = PredefinedBucketItem(1 << 32);
+        let second = PredefinedBucketItem((1 << 32) + 1);
+        let replacement = PredefinedBucketItem(3 << 32);
+        assert_eq!(filter.insert_if_not_present(&first), None);
+        assert_eq!(filter.insert_if_not_present(&second), None);
+
+        let evicted = filter.insert_if_not_present(&replacement).unwrap();
+        assert!(evicted.matches_key(&first, &filter));
+        assert!(evicted.matches_key(&second, &filter));
+        assert!(!filter.contains(&first));
+        assert!(filter.contains(&second));
+        assert!(filter.contains(&replacement));
+        assert_eq!(filter.get_item_count(), 2);
+    }
+
+    // Evictions identify only a fingerprint, not its bucket. Two words with the
+    // same fingerprint can live in disjoint buckets, so removing every matching
+    // word would undercount the remaining entries. Keep one live key per fingerprint
+    // in tests that need an exact count.
+    fn insert_distinct<'a, H: BuildHasher, K: Hash>(
+        filter: &CuckooFilter<H>,
+        keys: &'a [K],
+        insert: impl Fn(&K) -> Option<Fingerprint>,
+    ) -> HashMap<Fingerprint, &'a K> {
+        let mut stored = HashMap::new();
+        for key in keys {
+            let fp = filter.get_fingerprint(key);
+            if let Entry::Vacant(entry) = stored.entry(fp) {
+                entry.insert(key);
+                if let Some(evicted) = insert(key) {
+                    assert!(stored.remove(&evicted).is_some());
+                }
+            }
+        }
+        stored
+    }
+
+    #[test]
     fn scan_and_update_full() {
         let words = get_words(0..100_000);
         let filter = CuckooFilter::new_random(
@@ -1091,19 +1142,7 @@ mod tests {
 
         assert_eq!(filter.get_item_count(), 0);
 
-        let mut stored_words = HashSet::new();
-
-        for (index, word) in words.iter().enumerate() {
-            stored_words.insert(word);
-            if let Some(evicted_fp) = filter.insert(word) {
-                words[0..=index]
-                    .iter()
-                    .filter(|w| evicted_fp.matches_key(w, &filter))
-                    .for_each(|evicted_word| {
-                        stored_words.remove(evicted_word);
-                    });
-            }
-        }
+        let stored_words = insert_distinct(&filter, &words, |word| filter.insert(word));
 
         assert_eq!(filter.get_item_count(), stored_words.len());
 
@@ -1112,7 +1151,7 @@ mod tests {
         }
 
         assert_eq!(filter.get_item_count(), stored_words.len());
-        for word in stored_words.iter() {
+        for &word in stored_words.values() {
             assert!(
                 filter.contains(word),
                 "Word: {word} expected in the filter, but not found"
@@ -1147,32 +1186,12 @@ mod tests {
 
         assert_eq!(filter.get_item_count(), 0);
 
-        let mut stored_words = HashSet::new();
+        let stored_words =
+            insert_distinct(&filter, &words, |word| filter.insert_if_not_present(word));
 
-        for (index, word) in words.iter().enumerate() {
-            stored_words.insert(word);
-            if let Some(evicted_fp) = filter.insert_if_not_present(word) {
-                words[0..=index]
-                    .iter()
-                    .filter(|w| evicted_fp.matches_key(w, &filter))
-                    .for_each(|evicted_word| {
-                        stored_words.remove(evicted_word);
-                    });
-            }
-        }
-
-        let mut kept_words = HashSet::new();
-        for word in stored_words.clone().into_iter() {
-            kept_words.insert(word);
-            if let Some(evicted_fp) = filter.insert_if_not_present(word) {
-                words
-                    .iter()
-                    .filter(|w| evicted_fp.matches_key(w, &filter))
-                    .for_each(|evicted_word| {
-                        stored_words.remove(evicted_word);
-                        kept_words.remove(evicted_word);
-                    });
-            }
+        // Refreshing a resident key must not evict another entry.
+        for &word in stored_words.values() {
+            assert_eq!(filter.insert_if_not_present(word), None);
         }
 
         assert_eq!(filter.get_item_count(), stored_words.len());
@@ -1182,17 +1201,11 @@ mod tests {
             assert_eq!(filter.scan_and_update_full(), 0);
         }
 
-        assert_eq!(filter.get_item_count(), kept_words.len());
-        for word in kept_words.iter() {
+        assert_eq!(filter.get_item_count(), stored_words.len());
+        for &word in stored_words.values() {
             assert!(
                 filter.contains(word),
                 "Word: {word} expected in the filter, but not found"
-            );
-        }
-        for word in stored_words.difference(&kept_words) {
-            assert!(
-                !filter.contains(word),
-                "Filter contained {word}, but shouldn't have"
             );
         }
 
@@ -1200,7 +1213,7 @@ mod tests {
         assert_eq!(filter.scan_and_update_full(), 0);
 
         // LRU should remove all entries now
-        assert_eq!(filter.scan_and_update_full(), kept_words.len());
+        assert_eq!(filter.scan_and_update_full(), stored_words.len());
         for word in &words {
             assert!(
                 !filter.contains(word),
@@ -1229,19 +1242,8 @@ mod tests {
 
         assert_eq!(filter.get_item_count(), 0);
 
-        let mut stored_words = HashSet::new();
-
-        for (index, word) in words.iter().enumerate() {
-            stored_words.insert(word);
-            if let Some(evicted_fp) = filter.insert_if_not_present(word) {
-                words[0..=index]
-                    .iter()
-                    .filter(|w| evicted_fp.matches_key(w, &filter))
-                    .for_each(|evicted_word| {
-                        stored_words.remove(evicted_word);
-                    });
-            }
-        }
+        let stored_words =
+            insert_distinct(&filter, &words, |word| filter.insert_if_not_present(word));
 
         assert_eq!(filter.get_item_count(), stored_words.len());
 
@@ -1251,7 +1253,7 @@ mod tests {
         }
 
         assert_eq!(filter.get_item_count(), stored_words.len());
-        for word in stored_words.iter() {
+        for &word in stored_words.values() {
             assert!(
                 filter.contains(word),
                 "Word: {word} expected in the filter, but not found"
@@ -1289,19 +1291,7 @@ mod tests {
 
         assert_eq!(filter.get_item_count(), 0);
 
-        let mut stored_words = HashSet::new();
-
-        for (index, word) in words.iter().enumerate() {
-            stored_words.insert(word);
-            if let Some(evicted_fp) = filter.insert(word) {
-                words[0..=index]
-                    .iter()
-                    .filter(|w| evicted_fp.matches_key(w, &filter))
-                    .for_each(|evicted_word| {
-                        stored_words.remove(evicted_word);
-                    });
-            }
-        }
+        let stored_words = insert_distinct(&filter, &words, |word| filter.insert(word));
 
         assert_eq!(filter.get_item_count(), stored_words.len());
 
@@ -1316,7 +1306,7 @@ mod tests {
         );
 
         assert_eq!(imported_filter.get_item_count(), stored_words.len());
-        for word in stored_words.iter() {
+        for &word in stored_words.values() {
             assert!(
                 imported_filter.contains(word),
                 "Word: {word} expected in the filter, but not found"
